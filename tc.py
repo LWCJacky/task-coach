@@ -562,7 +562,7 @@ def stored_secret() -> bytes:
     p = config_dir() / "license-secret"
     if not p.is_file():
         raise TcError("這台電腦找不到授權金鑰（使用者層級設定位置沒有 license-secret）。"
-                      "技能資料夾可能是從別台電腦複製來的：請執行 tc.py init 產生授權申請，交給提供這份技能的家人重新授權。",
+                      "技能資料夾可能是從別台電腦複製來的：請執行 tc.py init 產生授權申請，交給這份技能的提供者重新授權。",
                       EXIT_DEVICE)
     return bytes.fromhex(p.read_text(encoding="ascii").strip())
 
@@ -570,7 +570,7 @@ def stored_secret() -> bytes:
 DEVICE_MISMATCH = ("解不開：這台電腦和授權時登記的裝置不同（或授權金鑰不是這份安裝用的）。"
                    "技能內容只授權在原本那台電腦使用，複製到別台電腦會解不開。"
                    "如果是換了電腦、重灌或換了主機板／網卡，請執行 tc.py init 產生新的授權申請，"
-                   "交給提供這份技能的家人重新簽發授權。")
+                   "交給這份技能的提供者重新簽發授權。")
 
 
 # ---------------------------------------------------------------- init / install / status
@@ -611,7 +611,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     print()
     print(f"已產生授權申請：{out}")
     print(f"內容只有代號與 {len(req['devices'])} 個裝置識別碼的雜湊（SHA-256，無法反推原值），不含任何個人檔案。")
-    print("請使用者把這個檔案交給提供這份技能的家人；收到授權檔（.license）與金鑰檔（.agekey）後，"
+    print("請使用者把這個檔案交給這份技能的提供者；收到授權檔（.license）與金鑰檔（.agekey）後，"
           "存到這台電腦上（例如「下載」），告訴 AI 檔案位置，由 AI 執行 tc.py install。")
     return EXIT_OK
 
@@ -621,7 +621,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     lic_path, key_path = pathlib.Path(args.license), pathlib.Path(args.key)
     payload, payload_str, sig = load_license(lic_path)
     if not ssh_verify(tools.ssh_keygen, payload_str.encode("utf-8"), sig, LICENSE_NS):
-        raise TcError("授權檔的簽章驗證失敗：不是作者 " + AUTHOR + " 簽發的，或內容被改過。請向提供技能的家人重新索取。",
+        raise TcError("授權檔的簽章驗證失敗：不是作者 " + AUTHOR + " 簽發的，或內容被改過。請向技能的提供者重新索取。",
                       EXIT_LICENSE)
     rel = load_release()
     bundle = SKILL_DIR / rel["bundle"]
@@ -631,7 +631,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     if digest != rel["bundle_sha256"]:
         raise TcError("加密包的雜湊和發布紀錄不符（檔案損壞或被改過），請重新下載技能。", EXIT_LICENSE)
     if digest != payload.get("bundle_sha256"):
-        raise TcError(f"這份授權是給另一個版本的技能（目前是 {rel['version']}）。請向提供技能的家人索取這個版本的授權。",
+        raise TcError(f"這份授權是給另一個版本的技能（目前是 {rel['version']}）。請向技能的提供者索取這個版本的授權。",
                       EXIT_LICENSE)
     v = version_tuple(rel["version"])
     if not (version_tuple(payload["version_min"]) <= v <= version_tuple(payload["version_max"])):
