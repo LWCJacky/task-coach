@@ -402,12 +402,17 @@ def _lp(b: bytes) -> bytes:
     return len(b).to_bytes(4, "big") + b
 
 
-def binding_digest(author_raw: bytes, bundle_sha256: str, device_pub: str, version: str, code: str,
-                   devices: Sequence[dict]) -> bytes:
-    """B＝SHA-256(各欄位長度前綴後串接)：作者公鑰 32 位元組、封裝檔 SHA-256、裝置公鑰、版本、代號、裝置雜湊（排序）。"""
+def series_of(version: str) -> str:
+    """版本 X.Y.Z 的系列是 X.Y；同一系列的修訂版共用內容金鑰與授權。"""
+    parts = re.findall(r"\d+", version)
+    return ".".join(parts[:2]) if len(parts) >= 2 else version
+
+
+def binding_digest(author_raw: bytes, series: str, device_pub: str, code: str, devices: Sequence[dict]) -> bytes:
+    """B＝SHA-256(各欄位長度前綴後串接)：作者公鑰 32 位元組、系列 X.Y、裝置公鑰、代號、裝置雜湊（排序）。"""
     hashes = sorted(f"{d['kind']}:{d['hash']}" for d in devices)
-    fields = [b"task-coach-binding/v1", author_raw, bytes.fromhex(bundle_sha256), device_pub.encode("ascii"),
-              version.encode("ascii"), code.encode("ascii"), len(hashes).to_bytes(4, "big")]
+    fields = [b"task-coach-binding/v2", author_raw, series.encode("ascii"), device_pub.encode("ascii"),
+              code.encode("ascii"), len(hashes).to_bytes(4, "big")]
     fields += [h.encode("ascii") for h in hashes]
     return hashlib.sha256(b"".join(_lp(f) for f in fields)).digest()
 
@@ -665,6 +670,47 @@ def load_license(path: pathlib.Path) -> Tuple[dict, str, str]:
     return payload, payload_str, sig
 
 
+NEED_NEW_LICENSE = ("技能已更新到 {version}（系列 {series}），需要新版授權：{why}。"
+                    "請向技能的提供者索取系列 {series} 的新授權，收到後執行 tc.py install --license <檔>。"
+                    "不要重跑 tc.py init（裝置金鑰沿用；重跑會讓新授權裝不上）。")
+
+
+def check_license_series(payload: dict, rel: dict) -> None:
+    series = series_of(rel["version"])
+    if payload.get("format") != 3 or "series" not in payload:
+        raise TcError(NEED_NEW_LICENSE.format(version=rel["version"], series=series,
+                                              why="目前的授權是舊格式，新版的授權格式不同"), EXIT_LICENSE)
+    if payload["series"] != series:
+        raise TcError(NEED_NEW_LICENSE.format(version=rel["version"], series=series,
+                                              why=f"目前的授權是系列 {payload['series']} 的"), EXIT_LICENSE)
+
+
+def ensure_current() -> str:
+    """git pull 或重新下載後，release 比 vault 新：同系列就用已存的授權（設定位置的 license.json＋裝置私鑰）
+    自動重新安裝，不需要使用者給任何檔案；換系列或授權格式不符時只提醒，舊內容照常可讀。"""
+    info = installed()
+    if not RELEASE_JSON.is_file():
+        return ""
+    rel = load_release()
+    if info.get("version") == rel["version"]:
+        return ""
+    lic = config_dir() / "license.json"
+    try:
+        if not lic.is_file():
+            raise TcError(NEED_NEW_LICENSE.format(version=rel["version"], series=series_of(rel["version"]),
+                                                  why="這台電腦沒有已存的授權"), EXIT_LICENSE)
+        check_license_series(load_license(lic)[0], rel)
+    except TcError as e:
+        print(f"【注意】{e}（目前讀到的仍是已安裝的 {info.get('version')} 版內容。）", file=sys.stderr)
+        return str(e)
+    print(f"技能已從 {info.get('version')} 更新到 {rel['version']}（同系列 {series_of(rel['version'])}），"
+          "正在用已存的授權自動重新安裝…", file=sys.stderr)
+    import contextlib  # noqa: PLC0415
+    with contextlib.redirect_stdout(sys.stderr):
+        cmd_install(argparse.Namespace(license=str(lic)))
+    return ""
+
+
 def installed() -> dict:
     p = VAULT / "install.json"
     if not p.is_file():
@@ -818,12 +864,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     digest = sha256_file(bundle)
     if digest != rel["bundle_sha256"]:
         raise TcError("加密包的雜湊和發布紀錄不符（檔案損壞或被改過），請重新下載技能。", EXIT_LICENSE)
-    if digest != payload.get("bundle_sha256"):
-        raise TcError(f"這份授權是給另一個版本的技能（目前是 {rel['version']}）。請向技能的提供者索取這個版本的授權。",
-                      EXIT_LICENSE)
-    if payload.get("version") != rel["version"]:
-        raise TcError(f"這份授權是給 {payload.get('version')} 版的技能（目前是 {rel['version']}）。"
-                      "請向技能的提供者索取這個版本的授權。", EXIT_LICENSE)
+    check_license_series(payload, rel)
     licensed = as_kind_map(payload["devices"])
     cur = device_hashes()
     require_readable(cur, len(licensed))
@@ -844,7 +885,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         raise TcError("用這台電腦的裝置金鑰解不開授權檔：這份授權不是給這台電腦的。" + DEVICE_MISMATCH, EXIT_DEVICE)
     finally:
         del dev_ident
-    binding = binding_digest(ed25519_raw(author_pubkey_line()), digest, dev_doc["public"], rel["version"],
+    binding = binding_digest(ed25519_raw(author_pubkey_line()), series_of(rel["version"]), dev_doc["public"],
                              dev_doc["licensee"], dev_doc["devices"])
     k_raw = xor32(d_mask, content_key_mask(s_secret, binding))
     content_id_text = age_identity_from_bytes(k_raw) if len(k_raw) == 32 else "AGE-SECRET-KEY-1INVALID"
@@ -941,6 +982,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 
 def cmd_status(_args: argparse.Namespace) -> int:
+    ensure_current()
     info = installed()
     print(f"技能版本 {info['version']}，授權給「{info['licensee']}」，浮水印 {info['wm']}，安裝時間 {info['installed_at']}")
     print(f"使用者層級設定位置（授權金鑰、裝置金鑰、稽核紀錄 audit.jsonl）：{config_dir()}")
@@ -976,6 +1018,7 @@ class Reader:
     """解開已安裝的項目（金鑰只在記憶體，經標準輸入交給 age）。"""
 
     def __init__(self) -> None:
+        self.pending_update = ensure_current()
         self.info = installed()
         self.tools = Tools(need_ssh=False).require(need_ssh=False)
         self.secret = stored_secret()
@@ -996,6 +1039,8 @@ class Reader:
         try:
             data = age_decrypt_file(self.tools.age, self.identities, path)
         except AgeError:
+            if self.pending_update:  # 技能已更新、舊安裝的內容讀不了：說要新授權，不要誤導成重跑 init
+                raise TcError(self.pending_update, EXIT_LICENSE)
             raise TcError(DEVICE_MISMATCH, EXIT_DEVICE)
         if not data.startswith(HEADER_MAGIC):
             raise TcError("項目格式不對，請重新安裝（tc.py install）。")
@@ -1039,6 +1084,7 @@ def wm_line(kind: str, wm: str) -> str:
 
 
 def cmd_get(args: argparse.Namespace) -> int:
+    ensure_current()
     info = installed()
     items = info["items"]
     ids = resolve_ids(args.items, items)
@@ -1492,8 +1538,8 @@ def memory_index(ns: dict, data_dir, force_like: bool = False) -> sqlite3.Connec
 
 
 def _open_vfs() -> Tuple[VFS, dict]:
-    info = installed()
     reader = Reader()
+    info = installed()
     manifest = json.loads(reader.decrypt(MANIFEST_ID))
     return VFS(reader, manifest), info
 
