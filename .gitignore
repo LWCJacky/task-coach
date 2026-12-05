@@ -1,7 +1,7 @@
 # 安裝後的本機資料（密文、綁定這台電腦）與授權相關檔案，不進版本控制
 vault/
-vault.new/
-vault.old/
+vault.new*/
+vault.old*/
 *.agekey*
 *.license*
 task-coach-request-*.json

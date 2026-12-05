@@ -685,12 +685,104 @@ def check_license_series(payload: dict, rel: dict) -> None:
                                               why=f"目前的授權是系列 {payload['series']} 的"), EXIT_LICENSE)
 
 
+LOCK_WAIT_SECONDS = 300      # 等另一個 tc.py 安裝完的上限
+LOCK_STALE_SECONDS = 900     # 鎖檔超過這麼久視為行程中斷留下的（Windows 無法安全判斷行程是否還在，只看時間）
+_LOCK_DEPTH = 0
+
+
+class InstallLock:
+    """安裝與自動更新的互斥鎖：使用者層級設定位置的 install.lock，用 O_CREAT|O_EXCL 建立（Windows、macOS 都可用）。
+    同一個行程內可重入（自動更新會呼叫安裝）。"""
+
+    def __init__(self) -> None:
+        self.path = config_dir() / "install.lock"
+        self.owned = False
+
+    def _stale(self) -> bool:
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+            age = dt.datetime.now().timestamp() - self.path.stat().st_mtime
+        except OSError:
+            return False
+        if age > LOCK_STALE_SECONDS:
+            return True
+        try:
+            pid = int(json.loads(raw).get("pid", 0))
+        except (ValueError, AttributeError):
+            return age > 5  # 寫到一半的鎖檔，給一點時間
+        if is_windows() or pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)  # POSIX：signal 0 只檢查行程在不在，不會送出任何訊號
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    def __enter__(self) -> "InstallLock":
+        global _LOCK_DEPTH
+        if _LOCK_DEPTH:
+            _LOCK_DEPTH += 1
+            return self
+        ensure_private_dir(self.path.parent)
+        deadline = dt.datetime.now().timestamp() + LOCK_WAIT_SECONDS
+        told = False
+        while True:
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if self._stale():
+                    try:
+                        raw = self.path.read_bytes()
+                        if self._stale() and self.path.read_bytes() == raw:
+                            self.path.unlink()
+                            print("（清掉上次中斷留下的安裝鎖。）", file=sys.stderr)
+                    except OSError:
+                        pass
+                    continue
+                if dt.datetime.now().timestamp() > deadline:
+                    raise TcError("另一個 tc.py 正在安裝或更新技能，等了很久還沒好。請稍候再試一次；"
+                                  f"如果確定沒有別的 tc.py 在跑，可以刪掉 {self.path} 後再試。", EXIT_ERR)
+                if not told:
+                    print("另一個 tc.py 正在安裝或更新技能，等它完成…", file=sys.stderr)
+                    told = True
+                import time  # noqa: PLC0415
+                time.sleep(0.2)
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"pid": os.getpid(), "time": now_iso()}))
+            break
+        self.owned = True
+        _LOCK_DEPTH = 1
+        return self
+
+    def __exit__(self, *exc) -> None:
+        global _LOCK_DEPTH
+        _LOCK_DEPTH -= 1
+        if self.owned and _LOCK_DEPTH == 0:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+
+
 def ensure_current() -> str:
-    """git pull 或重新下載後，release 比 vault 新：同系列就用已存的授權（設定位置的 license.json＋裝置私鑰）
-    自動重新安裝，不需要使用者給任何檔案；換系列或授權格式不符時只提醒，舊內容照常可讀。"""
+    """git pull 或重新下載後，release 版本和 vault 不同：同系列就用已存的授權（設定位置的 license.json＋裝置私鑰）
+    自動重新安裝，不需要使用者給任何檔案；換系列或授權格式不符時只提醒，舊內容照常可讀。
+    安裝期間持有互斥鎖；拿到鎖後再檢查一次（可能別的 tc.py 剛裝好）。"""
     info = installed()
     if not RELEASE_JSON.is_file():
         return ""
+    rel = load_release()
+    if info.get("version") == rel["version"]:
+        return ""
+    with InstallLock():
+        return _ensure_current_locked()
+
+
+def _ensure_current_locked() -> str:
+    info = installed()
     rel = load_release()
     if info.get("version") == rel["version"]:
         return ""
@@ -706,8 +798,15 @@ def ensure_current() -> str:
     print(f"技能已從 {info.get('version')} 更新到 {rel['version']}（同系列 {series_of(rel['version'])}），"
           "正在用已存的授權自動重新安裝…", file=sys.stderr)
     import contextlib  # noqa: PLC0415
-    with contextlib.redirect_stdout(sys.stderr):
-        cmd_install(argparse.Namespace(license=str(lic)))
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            cmd_install(argparse.Namespace(license=str(lic)))
+    except TcError as e:
+        msg = (f"自動更新到 {rel['version']} 沒有成功：{e} 目前仍讀已安裝的 {info.get('version')} 版內容。"
+               "請重新下載技能（或再 git pull 一次）後再試；也可以執行 "
+               f"tc.py install --license \"{lic}\" 用已存的授權重新安裝。")
+        print(f"【注意】{msg}", file=sys.stderr)
+        return msg
     return ""
 
 
@@ -851,6 +950,11 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
+    with InstallLock():
+        return _install_locked(args)
+
+
+def _install_locked(args: argparse.Namespace) -> int:
     tools = Tools().require()
     lic_path = pathlib.Path(args.license)
     payload, payload_str, sig = load_license(lic_path)
@@ -877,7 +981,8 @@ def cmd_install(args: argparse.Namespace) -> int:
     if keys_dir_pubkey_differs():
         print("注意：keys/ 裡的作者公鑰和 tc.py 內建的不同，以 tc.py 內建的為準。", file=sys.stderr)
 
-    # 內容金鑰導出：全部用「本機實際看到的」值組 B'，授權檔裡的欄位只用來給清楚的錯誤訊息
+    # 內容金鑰導出：B' 全部用「本機實際看到的」值（內建作者公鑰、本機 release 的系列、本機裝置公鑰、init 時記下的
+    # 代號與裝置雜湊）。授權檔的系列、格式、裝置公鑰、代號另外做程式檢查，只為了給清楚的錯誤訊息，不參與導出。
     try:
         s_secret = age_decrypt_bytes(tools.age, dev_ident + "\n", payload["wrapped_s"].encode("ascii"))
         d_mask = bytes.fromhex(payload["d"])
@@ -898,10 +1003,29 @@ def cmd_install(args: argparse.Namespace) -> int:
     wm_fp = device_fp(licensed)
     wm = f"tc-wm:{payload['licensee']}:{wm_fp}"
 
-    new = VAULT.with_name("vault.new")
-    if new.exists():
-        shutil.rmtree(new)
+    for leftover in list(SKILL_DIR.glob("vault.new*")) + list(SKILL_DIR.glob("vault.old*")):
+        shutil.rmtree(leftover, ignore_errors=True)  # 持有鎖，所以這些都是之前中斷留下的
+    new = VAULT.with_name(f"vault.new.{os.getpid()}")
     new.mkdir()
+    try:
+        fps, items, all_ids = _reencrypt_into(new, bundle, tools, content_id_text, recips, payload, wm, wm_fp, fp_key)
+    except BaseException:
+        shutil.rmtree(new, ignore_errors=True)
+        raise
+    (new / "fingerprints.txt").write_text("\n".join(fps) + "\n", encoding="ascii")
+    info = {"format": 1, "version": rel["version"], "licensee": payload["licensee"], "wm": wm, "device_fp": wm_fp,
+            "installed_at": now_iso(), "license_issued": payload.get("issued", ""),
+            "items": {i: {"kind": m["kind"], "allow": m.get("allow", False), "purpose": m["purpose"]}
+                      for i, m in items.items()}}
+    (new / ".gitignore").write_text("*\n", encoding="ascii")
+    (new / "install.json").write_text(json.dumps(info, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    _swap_vault(new)
+    _finish_install(lic_path, secret, all_ids, wm)
+    del content_id_text, secret, dev_ids
+    return EXIT_OK
+
+
+def _reencrypt_into(new, bundle, tools, content_id_text, recips, payload, wm, wm_fp, fp_key):
     with tempfile.TemporaryDirectory(prefix="tc-install-") as td, zipfile.ZipFile(bundle) as z:
         tdp = pathlib.Path(td)
         names = [n for n in z.namelist() if n.startswith("items/") and n.endswith(".age")]
@@ -910,7 +1034,6 @@ def cmd_install(args: argparse.Namespace) -> int:
         try:
             manifest = json.loads(age_decrypt_file(tools.age, content_id_text, tdp / item_filename(MANIFEST_ID)))
         except AgeError:
-            shutil.rmtree(new, ignore_errors=True)
             raise TcError("解不開：用這份授權導出的內容金鑰打不開加密包。授權和這份技能、作者公鑰或這台電腦的裝置金鑰"
                           "其中之一不相符（檔案被換過或改過）。請重新下載技能，並向這份技能的提供者重新申請授權。",
                           EXIT_LICENSE)
@@ -933,14 +1056,11 @@ def cmd_install(args: argparse.Namespace) -> int:
         workers = max(1, min(4, (os.cpu_count() or 2) - 1))
         with ThreadPoolExecutor(max_workers=workers) as ex:
             fps = sorted({h for hs in ex.map(work, all_ids) for h in hs})
-    (new / "fingerprints.txt").write_text("\n".join(fps) + "\n", encoding="ascii")
-    info = {"format": 1, "version": rel["version"], "licensee": payload["licensee"], "wm": wm, "device_fp": wm_fp,
-            "installed_at": now_iso(), "license_issued": payload.get("issued", ""),
-            "items": {i: {"kind": m["kind"], "allow": m.get("allow", False), "purpose": m["purpose"]}
-                      for i, m in items.items()}}
-    (new / "install.json").write_text(json.dumps(info, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    (new / ".gitignore").write_text("*\n", encoding="ascii")
-    old = VAULT.with_name("vault.old")
+    return fps, items, all_ids
+
+
+def _swap_vault(new: pathlib.Path) -> None:
+    old = VAULT.with_name(f"vault.old.{os.getpid()}")
     moved = False
     try:
         if old.exists():
@@ -962,10 +1082,12 @@ def cmd_install(args: argparse.Namespace) -> int:
                       f"{kept}，放置的授權檔也還在。", EXIT_ERR)
     shutil.rmtree(old, ignore_errors=True)
 
+
+def _finish_install(lic_path: pathlib.Path, secret: bytes, all_ids: List[str], wm: str) -> None:
     cfg = config_dir()
     write_private(cfg / "license-secret", secret.hex().encode("ascii") + b"\n")
-    write_private(cfg / "license.json", lic_path.read_bytes())
-    del content_id_text, secret, dev_ids
+    lic_bytes = lic_path.read_bytes()
+    write_private(cfg / "license.json", lic_bytes)
     removed = []
     for p in (lic_path,):
         try:
@@ -978,7 +1100,6 @@ def cmd_install(args: argparse.Namespace) -> int:
     print(f"授權金鑰、裝置金鑰與授權檔存放在使用者層級設定位置：{cfg}（不在技能或專案資料夾）。")
     print("已刪除放置的檔案：" + ("、".join(removed) if removed else "（無）") + "；中間的明文只存在記憶體，沒有寫到磁碟。")
     print("下一步：python tc.py get rules 取常駐守則全文。")
-    return EXIT_OK
 
 
 def cmd_status(_args: argparse.Namespace) -> int:
@@ -1041,6 +1162,12 @@ class Reader:
         except AgeError:
             if self.pending_update:  # 技能已更新、舊安裝的內容讀不了：說要新授權，不要誤導成重跑 init
                 raise TcError(self.pending_update, EXIT_LICENSE)
+            lic = config_dir() / "license.json"
+            if lic.is_file():
+                raise TcError(f"解不開已安裝的內容（{item_id}）。這台電腦已存有授權：請先執行 "
+                              f"tc.py install --license \"{lic}\" 用已存的授權重新安裝，不用重跑 init。"
+                              "如果重新安裝時說裝置不符，代表這台電腦不是授權的裝置，"
+                              "才需要向技能的提供者重新簽發授權。", EXIT_DEVICE)
             raise TcError(DEVICE_MISMATCH, EXIT_DEVICE)
         if not data.startswith(HEADER_MAGIC):
             raise TcError("項目格式不對，請重新安裝（tc.py install）。")
@@ -1611,7 +1738,7 @@ def cmd_leak_check(args: argparse.Namespace) -> int:
     scanner = LeakScanner()
     findings: List[str] = []
     for dirpath, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(("vault.new", "vault.old"))]
         for name in files:
             p = pathlib.Path(dirpath) / name
             rel = p.relative_to(root).as_posix()
