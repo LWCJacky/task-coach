@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "name": "task-coach",
+  "author": "LWCJacky",
+  "version": "0.10.0",
+  "bundle": "payload/task-coach-0.10.0.bundle",
+  "bundle_sha256": "b6cfb77c3d2be236c74196a50d1649cced1e485694168fe186a0da7df8d54360",
+  "items": 335,
+  "built": "2026-12-05"
+}
