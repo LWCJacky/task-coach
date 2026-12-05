@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """task-coach 讀取工具（明文，只用 Python 標準函式庫＋外部指令 age、ssh-keygen）。
 
-由 AI 執行，使用者只做一次性開通、交授權申請、放授權檔與金鑰。Windows 上沒有 python 指令時改用 py。
+由 AI 執行，使用者只做一次性開通、交授權申請、放授權檔。Windows 上沒有 python 指令時改用 py。
 
-  python tc.py init --code <被授權人代號>          環境檢查＋產生授權申請檔（只含裝置識別碼的雜湊）
-  python tc.py install --license <檔> --key <檔>   驗授權、驗加密包、驗裝置，逐項重新加密並綁定這台電腦
+  python tc.py init --code <被授權人代號>          環境檢查＋產生本機裝置金鑰對＋授權申請檔（裝置公鑰與識別碼雜湊）
+  python tc.py install --license <檔>              驗授權、導出內容金鑰、驗裝置，逐項重新加密並綁定這台電腦
   python tc.py status                              看安裝與授權狀態
   python tc.py index [關鍵字]                       看目錄索引（項目編號、一句用途、所屬情境）
   python tc.py get <項目…>                          解開項目，只輸出到畫面（不寫檔）
@@ -42,11 +42,12 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 AUTHOR = "LWCJacky"
+# 作者 Ed25519 簽章公鑰（OpenSSH 格式）。建置時寫入；驗章與內容金鑰導出都以這個常數為準。
+AUTHOR_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINSsMoQ3HwBFHmExRwYt/Dg2pbjxz5VB4VnFtqQuteO4"
 SKILL_DIR = pathlib.Path(__file__).resolve().parent
 VAULT = SKILL_DIR / "vault"
 RELEASE_JSON = SKILL_DIR / "release.json"
 RELEASE_SIG = SKILL_DIR / "release.json.sig"
-ALLOWED_SIGNERS = SKILL_DIR / "keys" / "allowed_signers"
 LICENSE_NS = "task-coach-license"
 RELEASE_NS = "task-coach-release"
 ENVELOPE_ID = "audit/envelope"
@@ -171,13 +172,50 @@ def _run(cmd: Sequence[str], data: Optional[bytes] = None, timeout: int = 120) -
         raise TcError(f"執行 {os.path.basename(cmd[0])} 失敗：{e}")
 
 
-def ssh_verify(ssh_keygen: str, message: bytes, signature: str, namespace: str,
-               allowed_signers: pathlib.Path = ALLOWED_SIGNERS) -> bool:
-    """依 OpenSSH ssh-keygen(1)：ssh-keygen -Y verify -f allowed_signers -I 簽署者 -n namespace -s 簽章檔 < 訊息"""
+def author_pubkey_line() -> str:
+    """作者公鑰：以 tc.py 內建常數為準；常數是空的（開發中）才讀 keys/author_ed25519.pub。"""
+    if AUTHOR_PUBKEY:
+        return AUTHOR_PUBKEY
+    p = SKILL_DIR / "keys" / "author_ed25519.pub"
+    return " ".join(p.read_text(encoding="ascii").split()[:2]) if p.is_file() else ""
+
+
+def keys_dir_pubkey_differs() -> bool:
+    p = SKILL_DIR / "keys" / "author_ed25519.pub"
+    if not AUTHOR_PUBKEY or not p.is_file():
+        return False
+    return " ".join(p.read_text(encoding="ascii").split()[:2]) != AUTHOR_PUBKEY
+
+
+def ed25519_raw(pub_line: str) -> bytes:
+    """OpenSSH 公鑰 blob（RFC 8709）：string "ssh-ed25519" ‖ string 32 位元組公鑰；取出 32 位元組。"""
+    try:
+        import base64  # noqa: PLC0415
+        keytype, b64 = pub_line.split()[:2]
+        blob = base64.b64decode(b64)
+        n = int.from_bytes(blob[:4], "big")
+        name, rest = blob[4:4 + n], blob[4 + n:]
+        m = int.from_bytes(rest[:4], "big")
+        raw = rest[4:4 + m]
+    except (ValueError, IndexError):
+        raise TcError("作者公鑰格式不對，技能資料夾不完整，請重新下載。", EXIT_USAGE)
+    if keytype != "ssh-ed25519" or name != b"ssh-ed25519" or len(raw) != 32:
+        raise TcError("作者公鑰不是 Ed25519，技能資料夾不完整，請重新下載。", EXIT_USAGE)
+    return raw
+
+
+def ssh_verify(ssh_keygen: str, message: bytes, signature: str, namespace: str) -> bool:
+    """依 OpenSSH ssh-keygen(1)：ssh-keygen -Y verify -f allowed_signers -I 簽署者 -n namespace -s 簽章檔 < 訊息。
+    allowed_signers 由內建的作者公鑰常數臨時產生（keys/allowed_signers 只是給人看的副本）。"""
+    pub = author_pubkey_line()
+    if not pub:
+        return False
     with tempfile.TemporaryDirectory(prefix="tc-sig-") as td:
         sig = pathlib.Path(td) / "msg.sig"
         sig.write_text(signature, encoding="ascii")
-        p = _run([ssh_keygen, "-Y", "verify", "-f", str(allowed_signers), "-I", AUTHOR,
+        signers = pathlib.Path(td) / "allowed_signers"
+        signers.write_text(f'{AUTHOR} namespaces="{LICENSE_NS},{RELEASE_NS}" {pub}\n', encoding="ascii")
+        p = _run([ssh_keygen, "-Y", "verify", "-f", str(signers), "-I", AUTHOR,
                   "-n", namespace, "-s", str(sig)], message, timeout=30)
     return p.returncode == 0
 
@@ -193,7 +231,7 @@ def ssh_supports_y(ssh_keygen: str) -> bool:
 
 def find_ssh_keygen() -> Tuple[Optional[str], str]:
     """找一支能驗證本發布版本簽章的 ssh-keygen。回傳 (路徑, 問題)；問題是 ""、no_tool、no_y、bad_sig、missing。"""
-    if not (RELEASE_JSON.is_file() and RELEASE_SIG.is_file() and ALLOWED_SIGNERS.is_file()):
+    if not (RELEASE_JSON.is_file() and RELEASE_SIG.is_file() and author_pubkey_line()):
         return None, "missing"
     msg = RELEASE_JSON.read_bytes()
     sig = RELEASE_SIG.read_text(encoding="ascii")
@@ -242,11 +280,22 @@ def age_decrypt_file(age: str, identities: str, path: pathlib.Path) -> bytes:
     return p.stdout
 
 
-def age_decrypt_with_keyfile(age: str, keyfile: pathlib.Path, data: bytes) -> bytes:
-    p = _run([age, "-d", "-i", str(keyfile)], data)
-    if p.returncode != 0:
-        raise AgeError(p.stderr.decode("utf-8", "replace").strip())
-    return p.stdout
+def age_decrypt_bytes(age: str, identities: str, data: bytes) -> bytes:
+    """密文在記憶體時：只把密文寫成暫存檔（密文不怕落地），金鑰照舊經標準輸入。"""
+    with tempfile.TemporaryDirectory(prefix="tc-ct-") as td:
+        p = pathlib.Path(td) / "ct.age"
+        p.write_bytes(data)
+        return age_decrypt_file(age, identities, p)
+
+
+def age_keygen_new(age_keygen: str) -> str:
+    """新產生一把 age X25519 私鑰（只回傳在記憶體，不寫檔）。"""
+    p = _run([age_keygen])
+    ident = next((ln.strip() for ln in p.stdout.decode("ascii", "replace").splitlines()
+                  if ln.startswith("AGE-SECRET-KEY-1")), "")
+    if p.returncode != 0 or not ident:
+        raise AgeError("age-keygen 產生金鑰失敗：" + p.stderr.decode("utf-8", "replace").strip())
+    return ident
 
 
 def age_encrypt(age: str, recipients: Sequence[str], data: bytes, out: Optional[pathlib.Path] = None) -> bytes:
@@ -311,13 +360,66 @@ def bech32_encode(hrp: str, data: bytes) -> str:
     return hrp + "1" + "".join(_B32[d] for d in five + checksum)
 
 
+def bech32_decode(text: str) -> Tuple[str, bytes]:
+    s = text.strip().lower()
+    pos = s.rfind("1")
+    if pos < 1 or len(s) - pos < 7:
+        raise ValueError("不是 Bech32 字串")
+    hrp = s[:pos]
+    data = [_B32.index(c) for c in s[pos + 1:]]
+    expand = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    if _bech32_polymod(expand + data) != 1:
+        raise ValueError("Bech32 檢查碼不符")
+    acc, bits, out = 0, 0, bytearray()
+    for v in data[:-6]:
+        acc = (acc << 5) | v
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+    if bits >= 5 or (acc & ((1 << bits) - 1)):
+        raise ValueError("Bech32 填充位元不對")
+    return hrp, bytes(out)
+
+
 def age_identity_from_bytes(key32: bytes) -> str:
     return bech32_encode("age-secret-key-", key32).upper()
 
 
-def license_secret_from_identity(identity: str) -> bytes:
-    """授權金鑰：由被授權人的 age 私鑰單向導出；存在使用者層級設定位置，無法反推回 age 私鑰。"""
-    return hkdf(identity.strip().encode("ascii"), b"task-coach/license-secret/v1", b"license-secret")
+def age_identity_bytes(identity: str) -> bytes:
+    """age X25519 私鑰字串（AGE-SECRET-KEY-1…）裡的 32 位元組原始值。"""
+    hrp, raw = bech32_decode(identity)
+    if hrp != "age-secret-key-" or len(raw) != 32:
+        raise ValueError("不是 age X25519 私鑰")
+    return raw
+
+
+def xor32(a: bytes, b: bytes) -> bytes:
+    return bytes(x ^ y for x, y in zip(a, b)) if len(a) == len(b) else b""
+
+
+def _lp(b: bytes) -> bytes:
+    return len(b).to_bytes(4, "big") + b
+
+
+def binding_digest(author_raw: bytes, bundle_sha256: str, device_pub: str, version: str, code: str,
+                   devices: Sequence[dict]) -> bytes:
+    """B＝SHA-256(各欄位長度前綴後串接)：作者公鑰 32 位元組、封裝檔 SHA-256、裝置公鑰、版本、代號、裝置雜湊（排序）。"""
+    hashes = sorted(f"{d['kind']}:{d['hash']}" for d in devices)
+    fields = [b"task-coach-binding/v1", author_raw, bytes.fromhex(bundle_sha256), device_pub.encode("ascii"),
+              version.encode("ascii"), code.encode("ascii"), len(hashes).to_bytes(4, "big")]
+    fields += [h.encode("ascii") for h in hashes]
+    return hashlib.sha256(b"".join(_lp(f) for f in fields)).digest()
+
+
+def content_key_mask(s_secret: bytes, binding: bytes) -> bytes:
+    """M＝HKDF-SHA256(S, salt=B, info="task-coach-key/v1", 32)；內容金鑰 K＝D ⊕ M。"""
+    return hkdf(s_secret, binding, b"task-coach-key/v1", 32)
+
+
+def license_secret_from(s_secret: bytes, binding: bytes) -> bytes:
+    """授權金鑰（vault 裝置綁定用）＝HKDF(S, salt=B)；存在使用者層級設定位置，推不回 S 與內容金鑰。"""
+    return hkdf(s_secret, binding, b"task-coach/license-secret/v2", 32)
 
 
 def pair_infos(cur: Dict[str, List[str]]) -> List[bytes]:
@@ -333,9 +435,10 @@ def pair_infos(cur: Dict[str, List[str]]) -> List[bytes]:
     return infos
 
 
-def device_identities(secret: bytes, cur: Dict[str, List[str]]) -> List[str]:
-    """裝置綁定金鑰＝HKDF(授權金鑰, 兩種裝置識別碼雜湊)。任兩種識別碼沒變就解得開。"""
-    return [age_identity_from_bytes(hkdf(secret, b"task-coach/device-binding/v1", info)) for info in pair_infos(cur)]
+def device_identities(secret: bytes, raw: Dict[str, List[str]]) -> List[str]:
+    """裝置綁定金鑰＝HKDF(授權金鑰, 兩種裝置識別碼的「原始值」)。任兩種識別碼沒變就解得開。
+    用原始值（從不離開本機）而不用雜湊：雜湊寫在授權檔裡，照抄雜湊不能在別台電腦湊出金鑰。"""
+    return [age_identity_from_bytes(hkdf(secret, b"task-coach/device-binding/v1", info)) for info in pair_infos(raw)]
 
 
 def fingerprint_key(secret: bytes) -> bytes:
@@ -372,7 +475,18 @@ def _norm_mac(v: str) -> Optional[str]:
     return ":".join(h[i:i + 2] for i in range(0, 12, 2))
 
 
+_RAW_CACHE: Dict[str, List[Tuple[str, str]]] = {}
+
+
 def raw_identifiers() -> List[Tuple[str, str]]:
+    """同一次執行只讀一次（Windows 的 PowerShell 很慢）。"""
+    key = os.environ.get("TASK_COACH_TEST_DEVICE", "")
+    if key not in _RAW_CACHE:
+        _RAW_CACHE[key] = _read_raw_identifiers()
+    return list(_RAW_CACHE[key])
+
+
+def _read_raw_identifiers() -> List[Tuple[str, str]]:
     test = os.environ.get("TASK_COACH_TEST_DEVICE")
     if test:  # 測試用：假的裝置識別碼
         return [(k, v) for k, v in json.loads(test)]
@@ -492,7 +606,8 @@ def config_dir() -> pathlib.Path:
         return pathlib.Path(env)
     system = platform.system()
     if system == "Windows":
-        return pathlib.Path(os.environ.get("APPDATA") or pathlib.Path.home() / "AppData" / "Roaming") / "task-coach"
+        # %LOCALAPPDATA%：不隨網域帳號漫遊到別台電腦（裝置綁定的資料只該留在這台）
+        return pathlib.Path(os.environ.get("LOCALAPPDATA") or pathlib.Path.home() / "AppData" / "Local") / "task-coach"
     if system == "Darwin":
         return pathlib.Path.home() / "Library" / "Application Support" / "task-coach"
     return pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home() / ".config") / "task-coach"
@@ -504,7 +619,7 @@ def ensure_private_dir(path: pathlib.Path) -> None:
     if is_windows():
         if created:
             user = os.environ.get("USERNAME", "")
-            if user:  # 只給本人：關掉繼承、只授權目前使用者（失敗就沿用 %APPDATA% 本來的個人權限）
+            if user:  # 只給本人：關掉繼承、只授權目前使用者（失敗就沿用 %LOCALAPPDATA% 本來的個人權限）
                 _text(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"])
     else:
         os.chmod(path, 0o700)
@@ -553,7 +668,7 @@ def load_license(path: pathlib.Path) -> Tuple[dict, str, str]:
 def installed() -> dict:
     p = VAULT / "install.json"
     if not p.is_file():
-        raise TcError("技能還沒安裝（開通）。請照 SKILL.md 的初始化流程：tc.py init → 交授權申請 → 放授權檔與金鑰 → tc.py install。",
+        raise TcError("技能還沒安裝（開通）。請照 SKILL.md 的初始化流程：tc.py init → 交授權申請 → 放授權檔 → tc.py install。",
                       EXIT_USAGE)
     return json.loads(p.read_text(encoding="utf-8"))
 
@@ -565,6 +680,53 @@ def stored_secret() -> bytes:
                       "技能資料夾可能是從別台電腦複製來的：請執行 tc.py init 產生授權申請，交給這份技能的提供者重新授權。",
                       EXIT_DEVICE)
     return bytes.fromhex(p.read_text(encoding="ascii").strip())
+
+
+# ---------------------------------------------------------------- 本機裝置金鑰對
+
+def device_key_path() -> pathlib.Path:
+    return config_dir() / "device-key.json"
+
+
+def raw_identifier_map() -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for kind, value in raw_identifiers():
+        out.setdefault(kind, []).append(value)
+    return {k: sorted(set(v)) for k, v in out.items()}
+
+
+def device_key_masks(raw: Dict[str, List[str]]) -> List[bytes]:
+    """遮罩由裝置識別碼「原始值」（從不離開本機）兩兩組合導出；只防止直接複製設定檔，不是強保護。"""
+    return [hkdf(info, b"task-coach/device-key-mask/v1", b"device-key", 32) for info in pair_infos(raw)]
+
+
+def create_device_key(tools: "Tools", code: str, cur: Dict[str, List[str]]) -> dict:
+    ident = age_keygen_new(tools.age_keygen)
+    pub = age_recipients(tools.age_keygen, [ident])[0]
+    raw32 = age_identity_bytes(ident)
+    doc = {"format": 1, "licensee": code, "created": now_iso(), "public": pub,
+           "devices": [{"kind": k, "hash": h} for k in sorted(cur) for h in cur[k]],
+           "masked": [xor32(raw32, m).hex() for m in device_key_masks(raw_identifier_map())]}
+    write_private(device_key_path(), (json.dumps(doc, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
+    del ident, raw32
+    return doc
+
+
+def load_device_key(tools: "Tools") -> Tuple[dict, str]:
+    """讀本機裝置金鑰；用目前的識別碼原始值解遮罩，以 age-keygen -y 比對公鑰確認。回傳 (設定, 私鑰字串)。"""
+    p = device_key_path()
+    if not p.is_file():
+        raise TcError("這台電腦還沒有裝置金鑰：請先執行 tc.py init --code <代號> 產生授權申請，再用這次申請拿到的授權安裝。",
+                      EXIT_DEVICE)
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    cands = [age_identity_from_bytes(xor32(bytes.fromhex(mk), m))
+             for mk in doc["masked"] for m in device_key_masks(raw_identifier_map())]
+    if cands:
+        for ident, pub in zip(cands, age_recipients(tools.age_keygen, cands)):
+            if pub == doc["public"]:
+                return doc, ident
+    raise TcError("這台電腦的裝置識別碼和產生裝置金鑰時不同（設定檔可能是從別台電腦複製來的）。" + DEVICE_MISMATCH,
+                  EXIT_DEVICE)
 
 
 DEVICE_MISMATCH = ("解不開：這台電腦和授權時登記的裝置不同（或授權金鑰不是這份安裝用的）。"
@@ -595,13 +757,39 @@ def cmd_init(args: argparse.Namespace) -> int:
         return EXIT_OK if (tools.age and tools.ssh_keygen) else EXIT_USAGE
     if not CODE_RE.match(args.code):
         raise TcError("代號只能用英文字母、數字、底線、連字號，2 到 32 個字。", EXIT_USAGE)
+    if not tools.age or not tools.age_keygen:
+        raise TcError("要先裝好 age 才能產生裝置金鑰與授權申請（見上方安裝方式）。", EXIT_USAGE)
     cur = device_hashes()
-    if not cur:
-        raise TcError("讀不到這台電腦的任何裝置識別碼，無法產生授權申請。")
+    if len(cur) < 2:
+        raise TcError(f"讀不到這台電腦足夠的裝置識別碼（只讀到 {len(cur)} 種，至少要 2 種），所以沒有產生裝置金鑰與授權申請。"
+                      "可能是系統工具（PowerShell 等）暫時無法執行：請稍後再試；一直失敗請重新開機後重試。", EXIT_ERR)
+    doc = None
+    if device_key_path().is_file():
+        reason = ""
+        try:
+            doc, _ident = load_device_key(tools)
+            del _ident
+        except (TcError, ValueError, KeyError):
+            doc, reason = None, "這台電腦現在讀到的裝置識別碼解不開既有的裝置金鑰"
+        if doc is not None and doc.get("licensee") != args.code:
+            reason = f"既有的裝置金鑰是給代號「{doc.get('licensee')}」的"
+        elif doc is not None and sorted(f"{d['kind']}:{d['hash']}" for d in doc["devices"]) != \
+                sorted(f"{k}:{h}" for k in cur for h in cur[k]):
+            reason = "裝置識別碼和產生裝置金鑰時不同"
+        if reason:
+            if not args.regenerate:
+                raise TcError(f"{reason}。重新產生裝置金鑰會讓「已申請、還沒安裝」的授權全部作廢（已安裝的不受影響）。"
+                              "請先向使用者說明並取得同意，再加 --regenerate 執行。", EXIT_USAGE)
+            doc = None
+    if doc is None:
+        doc = create_device_key(tools, args.code, cur)
+        print("\n已在這台電腦產生裝置金鑰對（私鑰只存在使用者層級設定位置，不會出現在申請檔或任何輸出）。")
+    else:
+        print("\n沿用這台電腦既有的裝置金鑰對。")
     rel = load_release() if RELEASE_JSON.is_file() else {}
-    req = {"type": "task-coach-license-request", "format": 1, "licensee": args.code, "created": now_iso(),
+    req = {"type": "task-coach-license-request", "format": 2, "licensee": args.code, "created": now_iso(),
            "platform": platform.system(), "release_version": rel.get("version", ""),
-           "devices": [{"kind": k, "hash": h} for k in sorted(cur) for h in cur[k]]}
+           "device_public_key": doc["public"], "devices": doc["devices"]}
     if args.out:
         out = pathlib.Path(args.out)
     else:
@@ -610,15 +798,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     out.write_text(json.dumps(req, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print()
     print(f"已產生授權申請：{out}")
-    print(f"內容只有代號與 {len(req['devices'])} 個裝置識別碼的雜湊（SHA-256，無法反推原值），不含任何個人檔案。")
-    print("請使用者把這個檔案交給這份技能的提供者；收到授權檔（.license）與金鑰檔（.agekey）後，"
-          "存到這台電腦上（例如「下載」），告訴 AI 檔案位置，由 AI 執行 tc.py install。")
+    print(f"內容只有代號、裝置公鑰與 {len(req['devices'])} 個裝置識別碼的雜湊（SHA-256；只存雜湊、不存原值），不含任何個人檔案。")
+    print("請使用者把這個檔案交給這份技能的提供者；收到授權檔（.license）後，"
+          "存到這台電腦上（例如「下載」），告訴 AI 檔案位置，由 AI 執行 tc.py install --license <檔>。")
     return EXIT_OK
 
 
 def cmd_install(args: argparse.Namespace) -> int:
     tools = Tools().require()
-    lic_path, key_path = pathlib.Path(args.license), pathlib.Path(args.key)
+    lic_path = pathlib.Path(args.license)
     payload, payload_str, sig = load_license(lic_path)
     if not ssh_verify(tools.ssh_keygen, payload_str.encode("utf-8"), sig, LICENSE_NS):
         raise TcError("授權檔的簽章驗證失敗：不是作者 " + AUTHOR + " 簽發的，或內容被改過。請向技能的提供者重新索取。",
@@ -633,27 +821,37 @@ def cmd_install(args: argparse.Namespace) -> int:
     if digest != payload.get("bundle_sha256"):
         raise TcError(f"這份授權是給另一個版本的技能（目前是 {rel['version']}）。請向技能的提供者索取這個版本的授權。",
                       EXIT_LICENSE)
-    v = version_tuple(rel["version"])
-    if not (version_tuple(payload["version_min"]) <= v <= version_tuple(payload["version_max"])):
-        raise TcError("技能版本不在授權範圍內。", EXIT_LICENSE)
+    if payload.get("version") != rel["version"]:
+        raise TcError(f"這份授權是給 {payload.get('version')} 版的技能（目前是 {rel['version']}）。"
+                      "請向技能的提供者索取這個版本的授權。", EXIT_LICENSE)
     licensed = as_kind_map(payload["devices"])
     cur = device_hashes()
     require_readable(cur, len(licensed))
     ok, matched, need = device_match(licensed, cur)
     if not ok:
         raise TcError(f"裝置不符（相符 {matched} 種，至少要 {need} 種）。" + DEVICE_MISMATCH, EXIT_DEVICE)
+    dev_doc, dev_ident = load_device_key(tools)
+    if payload.get("device_public_key") != dev_doc["public"] or payload.get("licensee") != dev_doc["licensee"]:
+        raise TcError("這份授權不是給這台電腦這次申請的（裝置公鑰或代號不同）。" + DEVICE_MISMATCH, EXIT_DEVICE)
+    if keys_dir_pubkey_differs():
+        print("注意：keys/ 裡的作者公鑰和 tc.py 內建的不同，以 tc.py 內建的為準。", file=sys.stderr)
 
-    key_text = key_path.read_text(encoding="utf-8-sig")
-    ids = [ln.strip() for ln in key_text.splitlines() if ln.strip().startswith("AGE-SECRET-KEY-1")]
-    if len(ids) != 1:
-        raise TcError("金鑰檔格式不對：裡面應該有一行 AGE-SECRET-KEY-1 開頭的金鑰。", EXIT_LICENSE)
+    # 內容金鑰導出：全部用「本機實際看到的」值組 B'，授權檔裡的欄位只用來給清楚的錯誤訊息
     try:
-        content_id = age_decrypt_with_keyfile(tools.age, key_path, payload["content_key_wrapped"].encode("ascii"))
-    except AgeError:
-        raise TcError("金鑰檔和授權檔不是同一組，解不開。請確認兩個檔案是同一次寄來的。", EXIT_LICENSE)
-    content_id_text = content_id.decode("ascii").strip()
-    secret = license_secret_from_identity(ids[0])
-    dev_ids = device_identities(secret, cur)
+        s_secret = age_decrypt_bytes(tools.age, dev_ident + "\n", payload["wrapped_s"].encode("ascii"))
+        d_mask = bytes.fromhex(payload["d"])
+    except (AgeError, KeyError, ValueError):
+        raise TcError("用這台電腦的裝置金鑰解不開授權檔：這份授權不是給這台電腦的。" + DEVICE_MISMATCH, EXIT_DEVICE)
+    finally:
+        del dev_ident
+    binding = binding_digest(ed25519_raw(author_pubkey_line()), digest, dev_doc["public"], rel["version"],
+                             dev_doc["licensee"], dev_doc["devices"])
+    k_raw = xor32(d_mask, content_key_mask(s_secret, binding))
+    content_id_text = age_identity_from_bytes(k_raw) if len(k_raw) == 32 else "AGE-SECRET-KEY-1INVALID"
+    del k_raw
+    secret = license_secret_from(s_secret, binding)
+    del s_secret
+    dev_ids = device_identities(secret, raw_identifier_map())
     recips = age_recipients(tools.age_keygen, dev_ids)
     fp_key = fingerprint_key(secret)
     wm_fp = device_fp(licensed)
@@ -668,7 +866,13 @@ def cmd_install(args: argparse.Namespace) -> int:
         names = [n for n in z.namelist() if n.startswith("items/") and n.endswith(".age")]
         for n in names:  # 只解壓縮密文
             (tdp / pathlib.PurePosixPath(n).name).write_bytes(z.read(n))
-        manifest = json.loads(age_decrypt_file(tools.age, content_id_text, tdp / item_filename(MANIFEST_ID)))
+        try:
+            manifest = json.loads(age_decrypt_file(tools.age, content_id_text, tdp / item_filename(MANIFEST_ID)))
+        except AgeError:
+            shutil.rmtree(new, ignore_errors=True)
+            raise TcError("解不開：用這份授權導出的內容金鑰打不開加密包。授權和這份技能、作者公鑰或這台電腦的裝置金鑰"
+                          "其中之一不相符（檔案被換過或改過）。請重新下載技能，並向這份技能的提供者重新申請授權。",
+                          EXIT_LICENSE)
         items = manifest["items"]
         all_ids = [MANIFEST_ID] + list(items)
 
@@ -714,15 +918,15 @@ def cmd_install(args: argparse.Namespace) -> int:
         kept = "原本的安裝沒有被破壞" if (VAULT.exists() or not moved) else "原本的安裝暫時移到 vault.old，重新安裝成功後會自動清掉"
         raise TcError(f"沒辦法更換技能資料夾裡的 vault 資料夾（{e.__class__.__name__}）。常見原因：雲端同步（例如 OneDrive）"
                       "或防毒軟體正在讀取這些檔案。請稍等一兩分鐘、關掉開著技能資料夾的視窗後，再執行一次安裝；"
-                      f"{kept}，放置的授權檔與金鑰檔也還在。", EXIT_ERR)
+                      f"{kept}，放置的授權檔也還在。", EXIT_ERR)
     shutil.rmtree(old, ignore_errors=True)
 
     cfg = config_dir()
     write_private(cfg / "license-secret", secret.hex().encode("ascii") + b"\n")
     write_private(cfg / "license.json", lic_path.read_bytes())
-    del content_id, content_id_text, secret, dev_ids
+    del content_id_text, secret, dev_ids
     removed = []
-    for p in (key_path, lic_path):
+    for p in (lic_path,):
         try:
             if p.resolve().parent != cfg.resolve():
                 p.unlink()
@@ -730,7 +934,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         except OSError:
             pass
     print(f"安裝完成：{len(all_ids)} 個項目已逐項重新加密、綁定這台電腦，並寫入浮水印（{wm}）。")
-    print(f"授權金鑰與授權檔存放在使用者層級設定位置：{cfg}（不在技能或專案資料夾）。")
+    print(f"授權金鑰、裝置金鑰與授權檔存放在使用者層級設定位置：{cfg}（不在技能或專案資料夾）。")
     print("已刪除放置的檔案：" + ("、".join(removed) if removed else "（無）") + "；中間的明文只存在記憶體，沒有寫到磁碟。")
     print("下一步：python tc.py get rules 取常駐守則全文。")
     return EXIT_OK
@@ -739,6 +943,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 def cmd_status(_args: argparse.Namespace) -> int:
     info = installed()
     print(f"技能版本 {info['version']}，授權給「{info['licensee']}」，浮水印 {info['wm']}，安裝時間 {info['installed_at']}")
+    print(f"使用者層級設定位置（授權金鑰、裝置金鑰、稽核紀錄 audit.jsonl）：{config_dir()}")
     lic = config_dir() / "license.json"
     if lic.is_file():
         payload, _, _ = load_license(lic)
@@ -781,7 +986,7 @@ class Reader:
                 require_readable(self.cur, len(as_kind_map(load_license(lic)[0]["devices"])))
             except (KeyError, TypeError):
                 pass
-        self.identities = "\n".join(device_identities(self.secret, self.cur)) + "\n"
+        self.identities = "\n".join(device_identities(self.secret, raw_identifier_map())) + "\n"
         self.headers: Dict[str, dict] = {}
 
     def decrypt(self, item_id: str) -> bytes:
@@ -1324,7 +1529,7 @@ KEY_PATTERNS = [
     ("加密的金鑰包裝", re.compile(r"-----BEGIN AGE ENCRYPTED FILE-----")),
 ]
 WM_RE = re.compile(r"tc-wm:[A-Za-z0-9_-]{2,32}:[0-9a-f]{12}")
-SECRET_NAMES = ("*.agekey", "*.license", "license-secret")
+SECRET_NAMES = ("*.agekey", "*.license", "license-secret", "device-key.json")
 
 
 class LeakScanner:
@@ -1430,9 +1635,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("init", help="環境檢查＋產生授權申請")
     s.add_argument("--code", help="被授權人代號（英數 2–32 字）")
     s.add_argument("--out", help="授權申請檔要存的位置（預設桌面）")
+    s.add_argument("--regenerate", action="store_true",
+                   help="既有裝置金鑰不能沿用時才加：重新產生（尚未安裝的授權會作廢；要先取得使用者同意）")
     s = sub.add_parser("install", help="安裝授權")
     s.add_argument("--license", required=True)
-    s.add_argument("--key", required=True)
+    s.add_argument("--key", help=argparse.SUPPRESS)  # 舊版流程的金鑰檔，現在不需要，給了也不使用
     sub.add_parser("status", help="看安裝與授權狀態")
     s = sub.add_parser("index", help="看目錄索引")
     s.add_argument("words", nargs="*")
